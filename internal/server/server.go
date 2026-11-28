@@ -10,6 +10,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"net/netip"
 	"strconv"
 	"strings"
 	"time"
@@ -31,10 +32,18 @@ type Config struct {
 	// QueryTimeout bounds each individual DNS query.
 	QueryTimeout time.Duration
 
-	// TrustProxy makes the rate limiter read the client address from
-	// X-Forwarded-For. Only enable this behind a proxy that sets the header,
-	// otherwise clients can spoof it to bypass the limit.
-	TrustProxy bool
+	// ClientIPHeader names a request header holding the client IP, such as
+	// CF-Connecting-IP, that a proxy in front of the server sets and
+	// overwrites. It takes precedence over TrustedHops. Only set it if the
+	// server is reachable exclusively through that proxy, otherwise clients
+	// can send the header themselves.
+	ClientIPHeader string
+
+	// TrustedHops is the number of trusted proxies in front of the server
+	// that append to X-Forwarded-For. The client is the entry that many
+	// places from the right; anything to its left is client-supplied and
+	// ignored. Zero ignores the header.
+	TrustedHops int
 
 	Logger *slog.Logger
 
@@ -231,20 +240,60 @@ func (s *Server) rateLimited(next http.HandlerFunc) http.HandlerFunc {
 	}
 }
 
-// clientKey identifies the caller for rate limiting.
+// clientKey identifies the caller for the request limit and query budget:
+// from ClientIPHeader if configured and valid, else from the X-Forwarded-For
+// entry TrustedHops from the right, else from the connection itself.
 func (s *Server) clientKey(r *http.Request) string {
-	if s.cfg.TrustProxy {
-		if fwd := r.Header.Get("X-Forwarded-For"); fwd != "" {
-			if first, _, found := strings.Cut(fwd, ","); found {
-				return strings.TrimSpace(first)
-			}
-			return strings.TrimSpace(fwd)
+	if h := s.cfg.ClientIPHeader; h != "" {
+		if ip, ok := parseIP(r.Header.Get(h)); ok {
+			return keyFor(ip)
 		}
 	}
-	if host, _, err := net.SplitHostPort(r.RemoteAddr); err == nil {
-		return host
+	if hops := s.cfg.TrustedHops; hops > 0 {
+		// Proxies may append to the header or add another one; either way
+		// the order is preserved across header lines.
+		var entries []string
+		for _, v := range r.Header.Values("X-Forwarded-For") {
+			entries = append(entries, strings.Split(v, ",")...)
+		}
+		if i := len(entries) - hops; i >= 0 {
+			if ip, ok := parseIP(entries[i]); ok {
+				return keyFor(ip)
+			}
+		}
+	}
+	host, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err != nil {
+		host = r.RemoteAddr
+	}
+	if ip, ok := parseIP(host); ok {
+		return keyFor(ip)
 	}
 	return r.RemoteAddr
+}
+
+// parseIP reads an address as proxies write it: bare, or with a port.
+func parseIP(s string) (netip.Addr, bool) {
+	s = strings.TrimSpace(s)
+	ip, err := netip.ParseAddr(s)
+	if err != nil {
+		ap, err := netip.ParseAddrPort(s)
+		if err != nil {
+			return netip.Addr{}, false
+		}
+		ip = ap.Addr()
+	}
+	return ip.Unmap().WithZone(""), true
+}
+
+// keyFor buckets IPv4 clients by address and IPv6 clients by their /64,
+// the smallest block an end site is normally given, so that one network
+// cannot rotate through its addresses for fresh budgets.
+func keyFor(ip netip.Addr) string {
+	if ip.Is6() {
+		return netip.PrefixFrom(ip, 64).Masked().String()
+	}
+	return ip.String()
 }
 
 func writeJSON(w http.ResponseWriter, status int, body any) {

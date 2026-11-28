@@ -10,6 +10,8 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"strconv"
+	"strings"
 	"syscall"
 	"time"
 
@@ -27,8 +29,14 @@ func runServe(args []string, stderr io.Writer) error {
 		"DNS queries (servers x records) allowed per rate window, per client")
 	rateWindow := fs.Duration("rate-window", time.Minute, "rate limit window")
 	timeout := fs.Duration("timeout", resolve.DefaultTimeout, "per-query DNS timeout")
-	trustProxy := fs.Bool("trust-proxy", os.Getenv("DNSPC_TRUST_PROXY") != "",
-		"read the client IP from X-Forwarded-For (only behind a proxy you control)")
+	clientIPHeader := fs.String("client-ip-header", os.Getenv("DNSPC_CLIENT_IP_HEADER"),
+		"take the client IP from this header, e.g. CF-Connecting-IP (only if every request comes through the proxy that sets it)")
+	defaultHops, err := envInt("DNSPC_TRUSTED_HOPS", 0)
+	if err != nil {
+		return err
+	}
+	trustedHops := fs.Int("trusted-hops", defaultHops,
+		"number of trusted proxies appending to X-Forwarded-For; the client is that many entries from the right")
 	logLevel := fs.String("log-level", envOr("DNSPC_LOG_LEVEL", "info"), "debug, info, warn or error")
 
 	fs.Usage = func() {
@@ -38,20 +46,29 @@ func runServe(args []string, stderr io.Writer) error {
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
+	if *trustedHops < 0 {
+		return fmt.Errorf("invalid -trusted-hops %d: must be 0 or more", *trustedHops)
+	}
 
 	level, err := parseLevel(*logLevel)
 	if err != nil {
 		return err
 	}
 	logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: level}))
+	if os.Getenv("DNSPC_TRUST_PROXY") != "" {
+		logger.Warn("DNSPC_TRUST_PROXY has been removed and is ignored; " +
+			"set DNSPC_CLIENT_IP_HEADER or DNSPC_TRUSTED_HOPS instead")
+	}
 
 	app := server.New(server.Config{
 		RateBurst:    *rateBurst,
 		RateWindow:   *rateWindow,
 		QueryBudget:  *queryBudget,
 		QueryTimeout: *timeout,
-		TrustProxy:   *trustProxy,
 		Logger:       logger,
+
+		ClientIPHeader: strings.TrimSpace(*clientIPHeader),
+		TrustedHops:    *trustedHops,
 	})
 	defer app.Close()
 
@@ -69,7 +86,8 @@ func runServe(args []string, stderr io.Writer) error {
 
 	errs := make(chan error, 1)
 	go func() {
-		logger.Info("listening", "addr", *addr, "version", Version)
+		logger.Info("listening", "addr", *addr, "version", Version,
+			"client_ip_header", *clientIPHeader, "trusted_hops", *trustedHops)
 		if err := httpServer.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			errs <- err
 		}
@@ -94,6 +112,19 @@ func parseLevel(name string) (slog.Level, error) {
 		return 0, fmt.Errorf("invalid log level %q", name)
 	}
 	return level, nil
+}
+
+// envInt reads an integer from the environment, or fallback if unset.
+func envInt(key string, fallback int) (int, error) {
+	value := os.Getenv(key)
+	if value == "" {
+		return fallback, nil
+	}
+	n, err := strconv.Atoi(strings.TrimSpace(value))
+	if err != nil {
+		return 0, fmt.Errorf("invalid %s %q: must be a number", key, value)
+	}
+	return n, nil
 }
 
 func envOr(key, fallback string) string {
