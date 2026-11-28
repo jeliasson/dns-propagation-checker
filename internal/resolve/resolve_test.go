@@ -346,3 +346,29 @@ func TestHasDiff(t *testing.T) {
 		}
 	}
 }
+
+func TestExpired(t *testing.T) {
+	if err := expired(context.Background()); err != nil {
+		t.Errorf("background: got %v, want nil", err)
+	}
+
+	live, cancelLive := context.WithTimeout(context.Background(), time.Hour)
+	defer cancelLive()
+	if err := expired(live); err != nil {
+		t.Errorf("future deadline: got %v, want nil", err)
+	}
+
+	cancelled, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := expired(cancelled); err != context.Canceled {
+		t.Errorf("cancelled: got %v, want %v", err, context.Canceled)
+	}
+
+	// A deadline in the past counts as expired even before ctx.Done would be
+	// observed; that is the window the semaphore check guards.
+	past, cancelPast := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+	defer cancelPast()
+	if err := expired(past); err != context.DeadlineExceeded {
+		t.Errorf("past deadline: got %v, want %v", err, context.DeadlineExceeded)
+	}
+}

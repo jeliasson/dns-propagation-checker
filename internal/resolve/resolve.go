@@ -59,15 +59,24 @@ func Do(ctx context.Context, req Request) (*Result, error) {
 			wg.Add(1)
 			go func(i, j int, rec question, srv target) {
 				defer wg.Done()
+				abandon := func(err error) {
+					result.Records[i].Answers[j] = Answer{
+						Server: srv.Server,
+						Values: []string{},
+						Error:  err.Error(),
+					}
+				}
 				select {
 				case sem <- struct{}{}:
 					defer func() { <-sem }()
 				case <-ctx.Done():
-					result.Records[i].Answers[j] = Answer{
-						Server: srv.Server,
-						Values: []string{},
-						Error:  ctx.Err().Error(),
-					}
+					abandon(ctx.Err())
+					return
+				}
+				// A slot can free up after the deadline has passed but before
+				// ctx.Done is closed; don't start a query that cannot finish.
+				if err := expired(ctx); err != nil {
+					abandon(err)
 					return
 				}
 				result.Records[i].Answers[j] = query(ctx, rec, srv, timeout)
@@ -84,6 +93,18 @@ func Do(ctx context.Context, req Request) (*Result, error) {
 	}
 	result.DurationMS = time.Since(started).Milliseconds()
 	return result, nil
+}
+
+// expired reports why ctx can no longer run a query: it was cancelled, or its
+// deadline has passed even if its timer has not fired yet.
+func expired(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if deadline, ok := ctx.Deadline(); ok && !time.Now().Before(deadline) {
+		return context.DeadlineExceeded
+	}
+	return nil
 }
 
 // question is a validated Record plus its wire type.
