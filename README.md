@@ -135,29 +135,73 @@ docker compose up --build                                       # from a clone
 
 On NixOS, `services.dnspc.enable = true;` runs it as a systemd unit under a
 `DynamicUser` with no capabilities and a read-only filesystem. Its options
-(`address`, `port`, `openFirewall`, `logLevel`, `trustProxy`, `extraArgs`) are
+(`address`, `port`, `openFirewall`, `logLevel`, `clientIpHeader`, `trustedHops`,
+`extraArgs`) are
 in `flake.nix`.
 
-| Flag            | Env                 | Default | Meaning                                         |
-| --------------- | ------------------- | ------- | ----------------------------------------------- |
-| `-addr`         | `DNSPC_ADDR`        | `:3000` | Listen address                                  |
-| `-timeout`      | none                | `5s`    | Per-query DNS timeout                           |
-| `-rate-burst`   | none                | `20`    | Requests per window, per client                 |
-| `-query-budget` | none                | `2048`  | DNS queries per window, per client              |
-| `-rate-window`  | none                | `1m`    | Rate limit window                               |
-| `-trust-proxy`  | `DNSPC_TRUST_PROXY` | off     | Take the client IP from `X-Forwarded-For`       |
-| `-log-level`    | `DNSPC_LOG_LEVEL`   | `info`  | `debug`, `info`, `warn` or `error`              |
+| Flag                | Env                      | Default | Meaning                                              |
+| ------------------- | ------------------------ | ------- | ---------------------------------------------------- |
+| `-addr`             | `DNSPC_ADDR`             | `:3000` | Listen address                                       |
+| `-timeout`          | none                     | `5s`    | Per-query DNS timeout                                |
+| `-rate-burst`       | none                     | `20`    | Requests per window, per client                      |
+| `-query-budget`     | none                     | `2048`  | DNS queries per window, per client                   |
+| `-rate-window`      | none                     | `1m`    | Rate limit window                                    |
+| `-client-ip-header` | `DNSPC_CLIENT_IP_HEADER` | unset   | Take the client IP from this header                  |
+| `-trusted-hops`     | `DNSPC_TRUSTED_HOPS`     | `0`     | Trusted proxies appending to `X-Forwarded-For`       |
+| `-log-level`        | `DNSPC_LOG_LEVEL`        | `info`  | `debug`, `info`, `warn` or `error`                   |
 
-Only enable `-trust-proxy` behind a proxy you control. Otherwise any client
-can set the header and sidestep the rate limit.
+### Behind a reverse proxy
 
-The server only queries public name servers. A server address that is, or a
-hostname that resolves to, a loopback, RFC 1918, link-local, CGNAT
-(`100.64.0.0/10`), unique local (`fc00::/7`), unspecified, multicast or
-broadcast address is rejected with `400`, so the service cannot be used to
-probe the network it runs in. Hostnames are resolved once, every address is
-checked, and the query goes to the checked address. The CLI has no such
-restriction, since checking a local resolver from your own machine is fine.
+The request limit and query budget are per client. By default the client is
+the address of the TCP connection, which behind a reverse proxy is the proxy
+itself, so every visitor would share one budget. Tell the server where the
+real client address is:
+
+- **`-client-ip-header`** names a header a proxy sets and overwrites with the
+  address it saw, such as Cloudflare's `CF-Connecting-IP`. It wins over
+  `-trusted-hops`. Only use it if the server can be reached exclusively
+  through that proxy: anyone who can connect directly can send the header
+  themselves.
+- **`-trusted-hops`** is the number of proxies in front of the server that
+  append to `X-Forwarded-For`. The client is the entry that many places from
+  the right. Entries further left were sent by the client and are ignored,
+  so they cannot be used to get a fresh budget.
+
+If the header is missing or does not hold a valid address, the server falls
+back to `-trusted-hops`, and then to the connection address. IPv6 clients
+are counted per `/64`, so one network cannot rotate through its addresses
+for fresh budgets.
+
+| Setup                                       | Setting                                     |
+| ------------------------------------------- | ------------------------------------------- |
+| Directly exposed                            | nothing                                     |
+| One proxy, e.g. Traefik, Caddy or nginx     | `DNSPC_TRUSTED_HOPS=1`                      |
+| Cloudflare Tunnel → Traefik (e.g. Coolify)  | `DNSPC_CLIENT_IP_HEADER=CF-Connecting-IP`, or `DNSPC_TRUSTED_HOPS=2` |
+
+Behind Cloudflare Tunnel and Traefik there are two appending hops: Cloudflare
+appends the client address and Traefik appends the address of `cloudflared`
+(for example `X-Forwarded-For: <client>, fddf:...::1`). `-trusted-hops 1`
+would therefore count every visitor as the tunnel. `CF-Connecting-IP` is
+only trustworthy if the app is not published on any port or route that
+bypasses Cloudflare.
+
+`-trust-proxy` / `DNSPC_TRUST_PROXY` has been removed. It used the left-most
+`X-Forwarded-For` entry, which the client controls. Use one of the settings
+above instead.
+
+### Public name servers only
+
+The web UI and API only query public name servers, given as an IP address on
+port 53. A hostname is rejected with `400` (`server "…" must be an IP
+address`) without being looked up, so the service cannot be used to find out
+which names exist on the network it runs in, or what they resolve to. So is
+any other port, and any loopback, RFC 1918, link-local, CGNAT
+(`100.64.0.0/10`), IETF protocol (`192.0.0.0/24`), benchmarking
+(`198.18.0.0/15`), reserved (`240.0.0.0/4`), unique local (`fc00::/7`),
+unspecified, multicast or broadcast address, and NAT64 (`64:ff9b::/96`) or
+6to4 (`2002::/16`) addresses that embed one of these. The CLI has none of
+these restrictions, since checking a local resolver by name or on another
+port from your own machine is fine.
 
 ### API
 
