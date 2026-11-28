@@ -1,25 +1,30 @@
 package resolve
 
 import (
-	"context"
 	"fmt"
 	"net"
 	"net/netip"
 	"strings"
 )
 
-// lookupHost resolves a server hostname. It is a variable so tests can
-// answer without a real resolver.
-var lookupHost = func(ctx context.Context, host string) ([]netip.Addr, error) {
-	return net.DefaultResolver.LookupNetIP(ctx, "ip", host)
-}
-
 // nonPublic lists ranges that netip's predicates do not already cover.
 var nonPublic = []netip.Prefix{
 	netip.MustParsePrefix("0.0.0.0/8"),          // "this network"
 	netip.MustParsePrefix("100.64.0.0/10"),      // CGNAT shared address space
+	netip.MustParsePrefix("192.0.0.0/24"),       // IETF protocol assignments
+	netip.MustParsePrefix("198.18.0.0/15"),      // benchmarking
+	netip.MustParsePrefix("240.0.0.0/4"),        // reserved, incl. broadcast
 	netip.MustParsePrefix("255.255.255.255/32"), // limited broadcast
+	netip.MustParsePrefix("64:ff9b:1::/48"),     // local-use NAT64 (RFC 8215)
 }
+
+var (
+	// nat64 is the well-known NAT64 prefix (RFC 6052); the IPv4 address
+	// is in the last 32 bits.
+	nat64 = netip.MustParsePrefix("64:ff9b::/96")
+	// sixToFour is 6to4 (RFC 3056); the IPv4 address follows the prefix.
+	sixToFour = netip.MustParsePrefix("2002::/16")
+)
 
 // isPublic reports whether ip is a unicast address routable on the public
 // internet, as far as a name server is concerned.
@@ -40,36 +45,39 @@ func isPublic(ip netip.Addr) bool {
 			return false
 		}
 	}
+	// IPv6 addresses that translate to an IPv4 address are only as public
+	// as the address they embed.
+	if b := ip.As16(); nat64.Contains(ip) {
+		return isPublic(netip.AddrFrom4([4]byte(b[12:16])))
+	} else if sixToFour.Contains(ip) {
+		return isPublic(netip.AddrFrom4([4]byte(b[2:6])))
+	}
 	return true
 }
 
 // publicAddr checks that the server at hostPort (as returned by
-// normalizeServer) only points at public addresses, and returns the
-// "ip:port" to dial. A hostname is resolved here so that the address that
-// was checked is the address that gets queried; every address it resolves
-// to must be public, so a name cannot smuggle in a private one.
-func publicAddr(ctx context.Context, address, hostPort string) (string, error) {
+// normalizeServer) is a public IP address on the DNS port, and returns the
+// "ip:port" to dial.
+//
+// Hostnames are refused outright rather than resolved: resolving them would
+// go through the resolver of the network the service runs in, and both the
+// answer and whether there was one tell a caller about that network.
+func publicAddr(address, hostPort string) (string, error) {
+	address = strings.TrimSpace(address)
 	host, port, err := net.SplitHostPort(hostPort)
 	if err != nil {
 		return "", fmt.Errorf("invalid server address %q", address)
 	}
-	address = strings.TrimSpace(address)
 
-	if ip, err := netip.ParseAddr(host); err == nil {
-		if !isPublic(ip) {
-			return "", fmt.Errorf("server address %q is not a public address", address)
-		}
-		return hostPort, nil
+	ip, err := netip.ParseAddr(host)
+	if err != nil || ip.Zone() != "" {
+		return "", fmt.Errorf("server %q must be an IP address", address)
 	}
-
-	ips, err := lookupHost(ctx, host)
-	if err != nil || len(ips) == 0 {
-		return "", fmt.Errorf("could not resolve server %q", address)
+	if !isPublic(ip) {
+		return "", fmt.Errorf("server address %q is not a public address", address)
 	}
-	for _, ip := range ips {
-		if !isPublic(ip) {
-			return "", fmt.Errorf("server %q resolves to %s, which is not a public address", address, ip.Unmap())
-		}
+	if port != "53" {
+		return "", fmt.Errorf("server %q: only port 53 is allowed", address)
 	}
-	return net.JoinHostPort(ips[0].Unmap().String(), port), nil
+	return hostPort, nil
 }
