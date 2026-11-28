@@ -64,4 +64,11 @@ type Request struct {
 
 	// Timeout bounds each individual query. Defaults to DefaultTimeout.
 	Timeout time.Duration `json:"-"`
+
+	// PublicOnly rejects name servers whose address is not publicly
+	// routable (loopback, private, link-local, CGNAT, multicast and so on).
+	// Hostnames are resolved up front, every address they resolve to is
+	// checked, and the query is sent to the checked address. A public
+	// service sets this so it cannot be used to probe its own network.
+	PublicOnly bool `json:"-"`
 }
