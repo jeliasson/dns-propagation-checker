@@ -143,12 +143,21 @@ in `flake.nix`.
 | `-addr`         | `DNSPC_ADDR`        | `:3000` | Listen address                                  |
 | `-timeout`      | none                | `5s`    | Per-query DNS timeout                           |
 | `-rate-burst`   | none                | `20`    | Requests per window, per client                 |
+| `-query-budget` | none                | `2048`  | DNS queries per window, per client              |
 | `-rate-window`  | none                | `1m`    | Rate limit window                               |
 | `-trust-proxy`  | `DNSPC_TRUST_PROXY` | off     | Take the client IP from `X-Forwarded-For`       |
 | `-log-level`    | `DNSPC_LOG_LEVEL`   | `info`  | `debug`, `info`, `warn` or `error`              |
 
 Only enable `-trust-proxy` behind a proxy you control. Otherwise any client
 can set the header and sidestep the rate limit.
+
+The server only queries public name servers. A server address that is, or a
+hostname that resolves to, a loopback, RFC 1918, link-local, CGNAT
+(`100.64.0.0/10`), unique local (`fc00::/7`), unspecified, multicast or
+broadcast address is rejected with `400`, so the service cannot be used to
+probe the network it runs in. Hostnames are resolved once, every address is
+checked, and the query goes to the checked address. The CLI has no such
+restriction, since checking a local resolver from your own machine is fine.
 
 ### API
 
@@ -190,8 +199,15 @@ counts as a `diff`, since an unreachable server has not been shown to agree.
 Other endpoints: `GET /api/defaults` (the UI's starting state and limits) and
 `GET /healthz`.
 
-Limits per request: 32 records, 16 servers, 64 KB body, 20 requests/minute per
-client.
+Limits per request: 32 records, 16 servers, 64 KB body, and a total deadline
+of the per-query timeout plus 5 s (10 s by default); queries still unfinished
+at the deadline are reported as errors on their answers.
+
+Limits per client: 20 requests/minute, and 2048 DNS queries/minute. A request
+costs one query per server/record pair, so a maximum-size request (16 × 32)
+costs 512 and a client can make four of those a minute. A request over either
+limit gets `429` with `Retry-After`, and a request refused for its query cost
+does not spend any budget.
 
 ## How it works
 
