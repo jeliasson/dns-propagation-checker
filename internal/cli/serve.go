@@ -23,6 +23,8 @@ func runServe(args []string, stderr io.Writer) error {
 
 	addr := fs.String("addr", envOr("DNSPC_ADDR", ":3000"), "listen address")
 	rateBurst := fs.Int("rate-burst", 20, "requests allowed per rate window, per client")
+	queryBudget := fs.Int("query-budget", server.DefaultQueryBudget,
+		"DNS queries (servers x records) allowed per rate window, per client")
 	rateWindow := fs.Duration("rate-window", time.Minute, "rate limit window")
 	timeout := fs.Duration("timeout", resolve.DefaultTimeout, "per-query DNS timeout")
 	trustProxy := fs.Bool("trust-proxy", os.Getenv("DNSPC_TRUST_PROXY") != "",
@@ -46,6 +48,7 @@ func runServe(args []string, stderr io.Writer) error {
 	app := server.New(server.Config{
 		RateBurst:    *rateBurst,
 		RateWindow:   *rateWindow,
+		QueryBudget:  *queryBudget,
 		QueryTimeout: *timeout,
 		TrustProxy:   *trustProxy,
 		Logger:       logger,

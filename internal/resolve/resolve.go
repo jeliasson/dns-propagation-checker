@@ -32,7 +32,7 @@ var DefaultServers = []Server{
 // A failure to reach one server is recorded on that Answer rather than
 // failing the run; only a malformed request returns an error.
 func Do(ctx context.Context, req Request) (*Result, error) {
-	servers, records, err := normalizeRequest(req)
+	servers, records, err := normalizeRequest(ctx, req)
 	if err != nil {
 		return nil, err
 	}
@@ -59,15 +59,24 @@ func Do(ctx context.Context, req Request) (*Result, error) {
 			wg.Add(1)
 			go func(i, j int, rec question, srv target) {
 				defer wg.Done()
+				abandon := func(err error) {
+					result.Records[i].Answers[j] = Answer{
+						Server: srv.Server,
+						Values: []string{},
+						Error:  err.Error(),
+					}
+				}
 				select {
 				case sem <- struct{}{}:
 					defer func() { <-sem }()
 				case <-ctx.Done():
-					result.Records[i].Answers[j] = Answer{
-						Server: srv.Server,
-						Values: []string{},
-						Error:  ctx.Err().Error(),
-					}
+					abandon(ctx.Err())
+					return
+				}
+				// A slot can free up after the deadline has passed but before
+				// ctx.Done is closed; don't start a query that cannot finish.
+				if err := expired(ctx); err != nil {
+					abandon(err)
 					return
 				}
 				result.Records[i].Answers[j] = query(ctx, rec, srv, timeout)
@@ -86,6 +95,18 @@ func Do(ctx context.Context, req Request) (*Result, error) {
 	return result, nil
 }
 
+// expired reports why ctx can no longer run a query: it was cancelled, or its
+// deadline has passed even if its timer has not fired yet.
+func expired(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if deadline, ok := ctx.Deadline(); ok && !time.Now().Before(deadline) {
+		return context.DeadlineExceeded
+	}
+	return nil
+}
+
 // question is a validated Record plus its wire type.
 type question struct {
 	Record Record
@@ -98,7 +119,7 @@ type target struct {
 	Addr   string
 }
 
-func normalizeRequest(req Request) ([]target, []question, error) {
+func normalizeRequest(ctx context.Context, req Request) ([]target, []question, error) {
 	servers := req.Servers
 	if len(servers) == 0 {
 		servers = DefaultServers
@@ -118,6 +139,11 @@ func normalizeRequest(req Request) ([]target, []question, error) {
 		addr, err := normalizeServer(srv.Address)
 		if err != nil {
 			return nil, nil, err
+		}
+		if req.PublicOnly {
+			if addr, err = publicAddr(ctx, srv.Address, addr); err != nil {
+				return nil, nil, err
+			}
 		}
 		name := strings.TrimSpace(srv.Name)
 		if name == "" {

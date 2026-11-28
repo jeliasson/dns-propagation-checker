@@ -2,13 +2,17 @@ package server
 
 import (
 	"encoding/json"
+	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/jeliasson/dns-propagation-checker/internal/resolve"
 )
 
 func newTestServer(t *testing.T) *Server {
@@ -139,8 +143,24 @@ func TestQueryRejectsWrongMethod(t *testing.T) {
 	}
 }
 
+// newPrivateTestServer is newTestServer with the public-address restriction
+// lifted, so tests can query servers on loopback.
+func newPrivateTestServer(t *testing.T, tweak func(*Config)) *Server {
+	t.Helper()
+	cfg := DefaultConfig()
+	cfg.QueryTimeout = 500 * time.Millisecond
+	cfg.Logger = slog.New(slog.NewTextHandler(io.Discard, nil))
+	cfg.allowPrivateServers = true
+	if tweak != nil {
+		tweak(&cfg)
+	}
+	s := New(cfg)
+	t.Cleanup(s.Close)
+	return s
+}
+
 func TestQueryReturnsResultsForUnreachableServer(t *testing.T) {
-	s := newTestServer(t)
+	s := newPrivateTestServer(t, nil)
 
 	// Port 1 on loopback will not answer; the request should still succeed
 	// with the failure recorded per answer.
@@ -229,4 +249,154 @@ func TestCloseIsIdempotent(t *testing.T) {
 	s := New(DefaultConfig())
 	s.Close()
 	s.Close() // must not panic on a double close
+}
+
+func TestQueryRejectsNonPublicServers(t *testing.T) {
+	s := newTestServer(t)
+
+	for _, addr := range []string{
+		"127.0.0.1:1", "10.0.0.1", "192.168.1.1", "172.16.0.53", "169.254.169.254",
+		"100.64.0.1", "[::1]:53", "fd00::53", "fe80::1", "0.0.0.0", "224.0.0.251",
+		"255.255.255.255", "localhost",
+	} {
+		body := `{"servers":[{"address":"` + addr + `"}],"records":[{"fqdn":"example.com","type":"A"}]}`
+		rec := do(t, s, http.MethodPost, "/api/query", body)
+		if rec.Code != http.StatusBadRequest {
+			t.Errorf("%s: status = %d, want 400 (%s)", addr, rec.Code, rec.Body.String())
+		}
+	}
+}
+
+func TestQueryBudgetChargesPerDNSQuery(t *testing.T) {
+	s := newPrivateTestServer(t, func(cfg *Config) {
+		cfg.QueryBudget = 10
+		cfg.RateBurst = 100
+	})
+
+	// Invalid types keep these off the network; the budget is charged before
+	// validation, like the request limit. Three default servers x three
+	// records costs 9 queries.
+	nine := `{"records":[{"fqdn":"a.example","type":"NOPE"},{"fqdn":"b.example","type":"NOPE"},{"fqdn":"c.example","type":"NOPE"}]}`
+	if rec := do(t, s, http.MethodPost, "/api/query", nine); rec.Code != http.StatusBadRequest {
+		t.Fatalf("first request: status = %d, want 400 (%s)", rec.Code, rec.Body.String())
+	}
+
+	rec := do(t, s, http.MethodPost, "/api/query", nine)
+	if rec.Code != http.StatusTooManyRequests {
+		t.Fatalf("second request: status = %d, want 429", rec.Code)
+	}
+	if rec.Header().Get("Retry-After") == "" {
+		t.Error("429 should carry Retry-After")
+	}
+
+	// The refused request consumed nothing, so one query's worth remains.
+	one := `{"servers":[{"address":"192.0.2.1"}],"records":[{"fqdn":"a.example","type":"NOPE"}]}`
+	if rec := do(t, s, http.MethodPost, "/api/query", one); rec.Code != http.StatusBadRequest {
+		t.Fatalf("one-query request: status = %d, want 400 (%s)", rec.Code, rec.Body.String())
+	}
+	if rec := do(t, s, http.MethodPost, "/api/query", one); rec.Code != http.StatusTooManyRequests {
+		t.Fatalf("budget should now be spent, status = %d", rec.Code)
+	}
+}
+
+func TestQueryCost(t *testing.T) {
+	records := func(n int) []resolve.Record { return make([]resolve.Record, n) }
+	servers := func(n int) []resolve.Server { return make([]resolve.Server, n) }
+
+	tests := []struct {
+		name string
+		req  queryRequest
+		want int
+	}{
+		{"default servers", queryRequest{Records: records(2)}, 2 * len(resolve.DefaultServers)},
+		{"maximum request", queryRequest{Servers: servers(16), Records: records(32)}, 512},
+		{"no records", queryRequest{Servers: servers(4)}, 0},
+		{"over the server cap is rejected, not charged", queryRequest{Servers: servers(17), Records: records(1)}, 0},
+		{"over the record cap is rejected, not charged", queryRequest{Servers: servers(1), Records: records(33)}, 0},
+	}
+	for _, tc := range tests {
+		if got := queryCost(tc.req); got != tc.want {
+			t.Errorf("%s: cost = %d, want %d", tc.name, got, tc.want)
+		}
+	}
+}
+
+// silentServer listens on UDP loopback and never answers, like a name server
+// that drops queries.
+func silentServer(t *testing.T) string {
+	t.Helper()
+	conn, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	t.Cleanup(func() { conn.Close() })
+	go func() {
+		buf := make([]byte, 4096)
+		for {
+			if _, _, err := conn.ReadFrom(buf); err != nil {
+				return
+			}
+		}
+	}()
+	return conn.LocalAddr().String()
+}
+
+func TestQueryAgainstSilentServerStopsAtDeadline(t *testing.T) {
+	const (
+		queryTimeout = 200 * time.Millisecond
+		margin       = 300 * time.Millisecond
+	)
+	s := newPrivateTestServer(t, func(cfg *Config) {
+		cfg.QueryTimeout = queryTimeout
+		cfg.deadlineMargin = margin
+	})
+	addr := silentServer(t)
+
+	// The worst case: 16 servers x 32 records, 512 queries. At 16 in flight
+	// and 200ms each, running them all would take 6.4s; the request deadline
+	// of 500ms must cut that short.
+	var req queryRequest
+	for i := range resolve.MaxServers {
+		req.Servers = append(req.Servers, resolve.Server{Name: fmt.Sprintf("s%d", i), Address: addr})
+	}
+	for j := range resolve.MaxRecords {
+		req.Records = append(req.Records, resolve.Record{FQDN: fmt.Sprintf("r%d.example.com", j), Type: "A"})
+	}
+	body, _ := json.Marshal(req)
+
+	started := time.Now()
+	rec := do(t, s, http.MethodPost, "/api/query", string(body))
+	elapsed := time.Since(started)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d (%s)", rec.Code, rec.Body.String())
+	}
+	if limit := queryTimeout + margin + time.Second; elapsed > limit {
+		t.Errorf("request took %v, want under %v", elapsed, limit)
+	}
+
+	var result resolve.Result
+	if err := json.Unmarshal(rec.Body.Bytes(), &result); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if len(result.Records) != resolve.MaxRecords {
+		t.Fatalf("got %d records, want %d", len(result.Records), resolve.MaxRecords)
+	}
+	abandoned := 0
+	for _, r := range result.Records {
+		if len(r.Answers) != resolve.MaxServers {
+			t.Fatalf("got %d answers, want %d", len(r.Answers), resolve.MaxServers)
+		}
+		for _, a := range r.Answers {
+			if a.Error == "" {
+				t.Errorf("%s @%s: expected an error from a silent server", r.Record.FQDN, a.Server.Name)
+			}
+			if strings.Contains(a.Error, "deadline exceeded") {
+				abandoned++
+			}
+		}
+	}
+	if abandoned == 0 {
+		t.Error("expected unfinished queries to be reported as abandoned at the deadline")
+	}
 }

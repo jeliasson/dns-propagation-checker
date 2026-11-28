@@ -39,6 +39,19 @@ func newLimiter(burst int, window time.Duration) *limiter {
 }
 
 func (l *limiter) allow(key string) bool {
+	ok, _ := l.allowN(key, 1)
+	return ok
+}
+
+// allowN takes cost tokens from key's bucket if it holds that many. When it
+// does not, nothing is taken and the returned duration is how long until the
+// bucket will have refilled enough. A cost larger than the burst can never be
+// satisfied and reports a full window.
+func (l *limiter) allowN(key string, cost int) (bool, time.Duration) {
+	if cost <= 0 {
+		return true, 0
+	}
+	need := float64(cost)
 	now := l.now()
 
 	l.mu.Lock()
@@ -53,11 +66,15 @@ func (l *limiter) allow(key string) bool {
 	b.tokens = min(l.burst, b.tokens+now.Sub(b.seen).Seconds()*l.rate)
 	b.seen = now
 
-	if b.tokens < 1 {
-		return false
+	if need > l.burst {
+		return false, time.Duration(l.burst / l.rate * float64(time.Second))
 	}
-	b.tokens--
-	return true
+	if b.tokens < need {
+		deficit := need - b.tokens
+		return false, time.Duration(deficit / l.rate * float64(time.Second))
+	}
+	b.tokens -= need
+	return true, 0
 }
 
 // sweep drops buckets that have been idle long enough to have fully refilled,
