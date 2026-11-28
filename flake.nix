@@ -36,6 +36,13 @@
           defaultPackage = self.packages.${pkgs.stdenv.hostPlatform.system}.default;
         in
         {
+          imports = [
+            (lib.mkRemovedOptionModule [ "services" "dnspc" "trustProxy" ] ''
+              It trusted the client-controlled left-most X-Forwarded-For entry.
+              Use services.dnspc.clientIpHeader or services.dnspc.trustedHops.
+            '')
+          ];
+
           options.programs.dnspc = {
             enable = lib.mkEnableOption "the dnspc command line tool";
             package = lib.mkOption {
@@ -84,14 +91,29 @@
               description = "Log verbosity.";
             };
 
-            trustProxy = lib.mkOption {
-              type = lib.types.bool;
-              default = false;
+            clientIpHeader = lib.mkOption {
+              type = lib.types.nullOr lib.types.str;
+              default = null;
+              example = "CF-Connecting-IP";
               description = ''
-                Read the client IP from `X-Forwarded-For` so that rate
-                limiting sees the real client rather than the proxy. Only
-                enable this behind a reverse proxy you control, since
-                otherwise any client can spoof the header.
+                Header holding the client IP, set and overwritten by the
+                proxy in front of the service, so that rate limiting sees the
+                real client rather than the proxy. Takes precedence over
+                {option}`services.dnspc.trustedHops`. Only set this if the
+                service is reachable exclusively through that proxy, since
+                otherwise any client can send the header itself.
+              '';
+            };
+
+            trustedHops = lib.mkOption {
+              type = lib.types.ints.unsigned;
+              default = 0;
+              example = 1;
+              description = ''
+                Number of trusted reverse proxies in front of the service
+                that append to `X-Forwarded-For`. The client is the entry that
+                many places from the right; entries further left are
+                client-supplied and ignored. 0 ignores the header.
               '';
             };
 
@@ -126,7 +148,8 @@
                     "-log-level"
                     cfg.logLevel
                   ]
-                  ++ lib.optional cfg.trustProxy "-trust-proxy"
+                  ++ lib.optionals (cfg.clientIpHeader != null) [ "-client-ip-header" cfg.clientIpHeader ]
+                  ++ lib.optionals (cfg.trustedHops > 0) [ "-trusted-hops" (toString cfg.trustedHops) ]
                   ++ cfg.extraArgs);
 
                   Restart = "on-failure";

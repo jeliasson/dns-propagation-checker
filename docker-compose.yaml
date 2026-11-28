@@ -10,9 +10,17 @@ services:
       - "3000:3000"
     environment:
       DNSPC_LOG_LEVEL: info
-      # Set when running behind a reverse proxy you control, so that rate
-      # limiting sees the real client IP instead of the proxy's.
-      # DNSPC_TRUST_PROXY: "1"
+      # Behind a reverse proxy, tell the server where the real client IP is,
+      # or every visitor shares the proxy's rate limit and query budget.
+      # See "Behind a reverse proxy" in the README.
+      #
+      # Behind Cloudflare (e.g. Cloudflare Tunnel -> Traefik), and only if the
+      # app is reachable exclusively through Cloudflare:
+      # DNSPC_CLIENT_IP_HEADER: CF-Connecting-IP
+      #
+      # Or the number of proxies appending to X-Forwarded-For (1 for a single
+      # Traefik/Caddy/nginx, 2 for Cloudflare Tunnel -> Traefik):
+      # DNSPC_TRUSTED_HOPS: "1"
     restart: unless-stopped
     read_only: true
     cap_drop:

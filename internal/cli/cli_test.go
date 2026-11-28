@@ -122,6 +122,33 @@ func TestRunServeRejectsBadFlags(t *testing.T) {
 	}
 }
 
+func TestRunServeTrustProxyIsGone(t *testing.T) {
+	code, _, stderr := run(t, "serve", "-trust-proxy")
+	if code != ExitError || !strings.Contains(stderr, "flag provided but not defined: -trust-proxy") {
+		t.Errorf("exit = %d, stderr = %q", code, stderr)
+	}
+}
+
+func TestRunServeRejectsBadTrustedHops(t *testing.T) {
+	if code, _, stderr := run(t, "serve", "-trusted-hops", "-1"); code != ExitError || !strings.Contains(stderr, "trusted-hops") {
+		t.Errorf("negative hops: exit = %d, stderr = %q", code, stderr)
+	}
+	t.Setenv("DNSPC_TRUSTED_HOPS", "two")
+	if code, _, stderr := run(t, "serve"); code != ExitError || !strings.Contains(stderr, "DNSPC_TRUSTED_HOPS") {
+		t.Errorf("non-numeric env: exit = %d, stderr = %q", code, stderr)
+	}
+}
+
+func TestEnvInt(t *testing.T) {
+	t.Setenv("DNSPC_TEST_INT", " 2 ")
+	if got, err := envInt("DNSPC_TEST_INT", 0); err != nil || got != 2 {
+		t.Errorf("envInt = %d, %v", got, err)
+	}
+	if got, err := envInt("DNSPC_TEST_UNSET", 7); err != nil || got != 7 {
+		t.Errorf("envInt unset = %d, %v", got, err)
+	}
+}
+
 func TestParseLevel(t *testing.T) {
 	if _, err := parseLevel("debug"); err != nil {
 		t.Errorf("debug should parse: %v", err)

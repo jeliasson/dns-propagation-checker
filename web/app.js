@@ -178,6 +178,44 @@ function setStatus(message, tone = "") {
   el.status.classList.toggle("error", tone === "error");
 }
 
+// The server only queries name servers given as an IP address on port 53:
+// "1.1.1.1", "1.1.1.1:53", "2606:4700:4700::1111" or "[2606:4700:4700::1111]:53".
+// It also refuses private ranges, which it reports itself.
+function serverAddressError(address) {
+  let host = address;
+  let port = "53";
+  const bracketed = /^\[([^\]]*)\](?::(.*))?$/.exec(address);
+  if (bracketed) {
+    host = bracketed[1];
+    port = bracketed[2] ?? "53";
+  } else if (address.split(":").length === 2) {
+    [host, port] = address.split(":");
+  }
+  if (!isIPv4(host) && !isIPv6(host)) {
+    return `server "${address}" must be an IP address`;
+  }
+  if (port !== "53") return `server "${address}": only port 53 is allowed`;
+  return "";
+}
+
+function isIPv4(host) {
+  const parts = host.split(".");
+  return (
+    parts.length === 4 &&
+    parts.every((p) => /^(0|[1-9][0-9]{0,2})$/.test(p) && Number(p) <= 255)
+  );
+}
+
+function isIPv6(host) {
+  if (!host.includes(":") || !/^[0-9a-fA-F:.]+$/.test(host)) return false;
+  try {
+    new URL(`http://[${host}]/`);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 async function runQuery() {
   const servers = state.servers
     .filter((s) => s.enabled && s.address.trim())
@@ -187,6 +225,10 @@ async function runQuery() {
     .map((r) => ({ fqdn: r.fqdn.trim(), type: r.type }));
 
   if (!servers.length) return setStatus("Enable at least one server.", "error");
+  for (const server of servers) {
+    const problem = serverAddressError(server.address);
+    if (problem) return setStatus(problem, "error");
+  }
   if (!records.length) return setStatus("Enable at least one record.", "error");
 
   el.query.disabled = true;

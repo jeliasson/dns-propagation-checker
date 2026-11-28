@@ -32,7 +32,7 @@ var DefaultServers = []Server{
 // A failure to reach one server is recorded on that Answer rather than
 // failing the run; only a malformed request returns an error.
 func Do(ctx context.Context, req Request) (*Result, error) {
-	servers, records, err := normalizeRequest(ctx, req)
+	servers, records, err := normalizeRequest(req)
 	if err != nil {
 		return nil, err
 	}
@@ -119,7 +119,7 @@ type target struct {
 	Addr   string
 }
 
-func normalizeRequest(ctx context.Context, req Request) ([]target, []question, error) {
+func normalizeRequest(req Request) ([]target, []question, error) {
 	servers := req.Servers
 	if len(servers) == 0 {
 		servers = DefaultServers
@@ -141,7 +141,7 @@ func normalizeRequest(ctx context.Context, req Request) ([]target, []question, e
 			return nil, nil, err
 		}
 		if req.PublicOnly {
-			if addr, err = publicAddr(ctx, srv.Address, addr); err != nil {
+			if addr, err = publicAddr(srv.Address, addr); err != nil {
 				return nil, nil, err
 			}
 		}

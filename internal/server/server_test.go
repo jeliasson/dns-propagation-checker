@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -216,23 +217,273 @@ func TestRateLimitReturns429(t *testing.T) {
 	}
 }
 
-func TestClientKeyIgnoresForwardedHeaderUnlessTrusted(t *testing.T) {
-	req := httptest.NewRequest(http.MethodPost, "/api/query", nil)
-	req.RemoteAddr = "203.0.113.9:4321"
-	req.Header.Set("X-Forwarded-For", "198.51.100.1, 10.0.0.1")
+func keyServer(t *testing.T, tweak func(*Config)) *Server {
+	t.Helper()
+	cfg := DefaultConfig()
+	if tweak != nil {
+		tweak(&cfg)
+	}
+	s := New(cfg)
+	t.Cleanup(s.Close)
+	return s
+}
 
-	untrusted := New(DefaultConfig())
-	defer untrusted.Close()
-	if got := untrusted.clientKey(req); got != "203.0.113.9" {
-		t.Errorf("untrusted clientKey = %q, want the socket address", got)
+func keyRequest(remote string, headers ...string) *http.Request {
+	req := httptest.NewRequest(http.MethodPost, "/api/query", nil)
+	req.RemoteAddr = remote
+	for i := 0; i+1 < len(headers); i += 2 {
+		req.Header.Add(headers[i], headers[i+1])
+	}
+	return req
+}
+
+func TestClientKeyIgnoresHeadersByDefault(t *testing.T) {
+	s := keyServer(t, nil)
+	req := keyRequest("203.0.113.9:4321",
+		"X-Forwarded-For", "198.51.100.1, 10.0.0.1",
+		"CF-Connecting-IP", "198.51.100.2")
+	if got := s.clientKey(req); got != "203.0.113.9" {
+		t.Errorf("clientKey = %q, want the socket address", got)
+	}
+}
+
+func TestClientKeyFromClientIPHeader(t *testing.T) {
+	s := keyServer(t, func(c *Config) { c.ClientIPHeader = "CF-Connecting-IP" })
+
+	tests := []struct {
+		name    string
+		headers []string
+		want    string
+	}{
+		{"header wins over a forged forwarded-for", []string{
+			"CF-Connecting-IP", "198.51.100.7", "X-Forwarded-For", "192.0.2.66"}, "198.51.100.7"},
+		{"header name is case-insensitive", []string{"cf-connecting-ip", " 198.51.100.7 "}, "198.51.100.7"},
+		{"mapped v4 is keyed as v4", []string{"CF-Connecting-IP", "::ffff:198.51.100.7"}, "198.51.100.7"},
+		{"missing header falls back to the socket", nil, "203.0.113.9"},
+		{"garbage falls back to the socket", []string{"CF-Connecting-IP", "not-an-ip"}, "203.0.113.9"},
+		{"a list is not an address", []string{"CF-Connecting-IP", "198.51.100.7, 192.0.2.1"}, "203.0.113.9"},
+	}
+	for _, tc := range tests {
+		if got := s.clientKey(keyRequest("203.0.113.9:4321", tc.headers...)); got != tc.want {
+			t.Errorf("%s: clientKey = %q, want %q", tc.name, got, tc.want)
+		}
+	}
+}
+
+func TestClientKeyFromTrustedHops(t *testing.T) {
+	tests := []struct {
+		name string
+		hops int
+		xff  []string
+		want string
+	}{
+		{"one hop takes the right-most entry", 1, []string{"198.51.100.1"}, "198.51.100.1"},
+		{"one hop ignores what the client prepended", 1, []string{"192.0.2.66, 198.51.100.1"}, "198.51.100.1"},
+		{"two hops skip the inner proxy", 2, []string{"198.51.100.1, 10.0.1.15"}, "198.51.100.1"},
+		{"two hops ignore a forged prefix", 2, []string{"192.0.2.66, 192.0.2.67, 198.51.100.1, fddf::1"}, "198.51.100.1"},
+		{"entries across header lines keep their order", 2, []string{"192.0.2.66", "198.51.100.1, fddf::1"}, "198.51.100.1"},
+		{"entries with ports are understood", 1, []string{"198.51.100.1:5555"}, "198.51.100.1"},
+		{"too few entries fall back to the socket", 2, []string{"198.51.100.1"}, "203.0.113.9"},
+		{"no header falls back to the socket", 1, nil, "203.0.113.9"},
+		{"a garbage entry falls back to the socket", 1, []string{"198.51.100.1, nonsense"}, "203.0.113.9"},
+	}
+	for _, tc := range tests {
+		s := keyServer(t, func(c *Config) { c.TrustedHops = tc.hops })
+		var headers []string
+		for _, v := range tc.xff {
+			headers = append(headers, "X-Forwarded-For", v)
+		}
+		if got := s.clientKey(keyRequest("203.0.113.9:4321", headers...)); got != tc.want {
+			t.Errorf("%s: clientKey = %q, want %q", tc.name, got, tc.want)
+		}
+	}
+}
+
+func TestClientKeyHeaderTakesPrecedenceOverHops(t *testing.T) {
+	s := keyServer(t, func(c *Config) {
+		c.ClientIPHeader = "CF-Connecting-IP"
+		c.TrustedHops = 1
+	})
+	req := keyRequest("203.0.113.9:4321", "CF-Connecting-IP", "198.51.100.7", "X-Forwarded-For", "198.51.100.1")
+	if got := s.clientKey(req); got != "198.51.100.7" {
+		t.Errorf("clientKey = %q, want the header", got)
+	}
+	// Without the header, the hop count still applies.
+	req = keyRequest("203.0.113.9:4321", "X-Forwarded-For", "198.51.100.1")
+	if got := s.clientKey(req); got != "198.51.100.1" {
+		t.Errorf("clientKey = %q, want the forwarded entry", got)
+	}
+}
+
+func TestClientKeyGroupsIPv6ByPrefix(t *testing.T) {
+	s := keyServer(t, func(c *Config) { c.ClientIPHeader = "CF-Connecting-IP" })
+	key := func(remote string, headers ...string) string {
+		return s.clientKey(keyRequest(remote, headers...))
 	}
 
-	cfg := DefaultConfig()
-	cfg.TrustProxy = true
-	trusted := New(cfg)
-	defer trusted.Close()
-	if got := trusted.clientKey(req); got != "198.51.100.1" {
-		t.Errorf("trusted clientKey = %q, want the first forwarded address", got)
+	a := key("[2001:db8:1:2::1]:443")
+	if a != "2001:db8:1:2::/64" {
+		t.Errorf("socket key = %q, want the /64", a)
+	}
+	if b := key("[2001:db8:1:2:ffff:ffff:ffff:ffff]:443"); b != a {
+		t.Errorf("same /64 got different keys %q and %q", a, b)
+	}
+	if c := key("[2001:db8:1:3::1]:443"); c == a {
+		t.Errorf("different /64s share key %q", c)
+	}
+	if h := key("192.0.2.1:1", "CF-Connecting-IP", "2001:db8:1:2:abcd::9"); h != a {
+		t.Errorf("header key = %q, want %q", h, a)
+	}
+	if z := key("[fe80::1%eth0]:443"); z != "fe80::/64" {
+		t.Errorf("zoned key = %q", z)
+	}
+}
+
+// budgetRequest is a one-server, one-record query against addr from a client
+// at remote, with any extra headers.
+func budgetRequest(s *Server, addr, remote string, headers ...string) *httptest.ResponseRecorder {
+	body := `{"servers":[{"address":"` + addr + `"}],"records":[{"fqdn":"a.example","type":"NOPE"}]}`
+	req := httptest.NewRequest(http.MethodPost, "/api/query", strings.NewReader(body))
+	req.RemoteAddr = remote
+	for i := 0; i+1 < len(headers); i += 2 {
+		req.Header.Add(headers[i], headers[i+1])
+	}
+	rec := httptest.NewRecorder()
+	s.ServeHTTP(rec, req)
+	return rec
+}
+
+func TestQueryBudgetIsNotResetByForgedForwardedFor(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		tweak func(*Config)
+		real  func(client string) []string
+	}{
+		{
+			name:  "behind Cloudflare with CF-Connecting-IP",
+			tweak: func(c *Config) { c.ClientIPHeader = "CF-Connecting-IP" },
+			real: func(client string) []string {
+				return []string{"CF-Connecting-IP", client}
+			},
+		},
+		{
+			name:  "behind Cloudflare and Traefik with two hops",
+			tweak: func(c *Config) { c.TrustedHops = 2 },
+			real: func(client string) []string {
+				return []string{"X-Forwarded-For", client + ", fddf::1"}
+			},
+		},
+	} {
+		s := newPrivateTestServer(t, func(c *Config) {
+			c.QueryBudget = 2
+			c.RateBurst = 100
+			tc.tweak(c)
+		})
+		const proxy = "10.0.1.15:40000"
+		forged := func(i int, client string) []string {
+			h := tc.real(client)
+			if h[0] == "X-Forwarded-For" {
+				h[1] = fmt.Sprintf("192.0.2.%d, ", i) + h[1]
+			} else {
+				h = append(h, "X-Forwarded-For", fmt.Sprintf("192.0.2.%d", i))
+			}
+			return h
+		}
+
+		for i := range 2 {
+			if rec := budgetRequest(s, "192.0.2.1", proxy, forged(i, "198.51.100.1")...); rec.Code != http.StatusBadRequest {
+				t.Fatalf("%s: request %d: status = %d, want 400 (%s)", tc.name, i, rec.Code, rec.Body.String())
+			}
+		}
+		if rec := budgetRequest(s, "192.0.2.1", proxy, forged(99, "198.51.100.1")...); rec.Code != http.StatusTooManyRequests {
+			t.Errorf("%s: forged header got a fresh budget, status = %d", tc.name, rec.Code)
+		}
+		// Another real client behind the same proxy has a budget of its own.
+		if rec := budgetRequest(s, "192.0.2.1", proxy, forged(1, "198.51.100.2")...); rec.Code != http.StatusBadRequest {
+			t.Errorf("%s: second client shares the first one's budget, status = %d", tc.name, rec.Code)
+		}
+	}
+}
+
+func TestQueryBudgetIsSharedAcrossAnIPv6Prefix(t *testing.T) {
+	s := newPrivateTestServer(t, func(c *Config) {
+		c.QueryBudget = 1
+		c.RateBurst = 100
+	})
+	if rec := budgetRequest(s, "192.0.2.1", "[2001:db8:1:2::1]:443"); rec.Code != http.StatusBadRequest {
+		t.Fatalf("first request: status = %d", rec.Code)
+	}
+	if rec := budgetRequest(s, "192.0.2.1", "[2001:db8:1:2::abcd]:443"); rec.Code != http.StatusTooManyRequests {
+		t.Errorf("another address in the same /64 got a fresh budget, status = %d", rec.Code)
+	}
+	if rec := budgetRequest(s, "192.0.2.1", "[2001:db8:1:3::1]:443"); rec.Code != http.StatusBadRequest {
+		t.Errorf("a different /64 should have its own budget, status = %d", rec.Code)
+	}
+}
+
+func TestRateLimitIsSharedAcrossAnIPv6Prefix(t *testing.T) {
+	s := newPrivateTestServer(t, func(c *Config) { c.RateBurst = 1 })
+	if rec := budgetRequest(s, "192.0.2.1", "[2001:db8:1:2::1]:443"); rec.Code == http.StatusTooManyRequests {
+		t.Fatal("first request was limited")
+	}
+	if rec := budgetRequest(s, "192.0.2.1", "[2001:db8:1:2::2]:443"); rec.Code != http.StatusTooManyRequests {
+		t.Errorf("another address in the same /64 got a fresh request limit, status = %d", rec.Code)
+	}
+}
+
+// countingServer listens on UDP loopback, never answers, and counts the
+// packets it receives.
+func countingServer(t *testing.T) (string, *atomic.Int64) {
+	t.Helper()
+	conn, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	t.Cleanup(func() { conn.Close() })
+	var n atomic.Int64
+	go func() {
+		buf := make([]byte, 4096)
+		for {
+			if _, _, err := conn.ReadFrom(buf); err != nil {
+				return
+			}
+			n.Add(1)
+		}
+	}()
+	return conn.LocalAddr().String(), &n
+}
+
+func TestOverBudgetRequestSendsNoQueries(t *testing.T) {
+	s := newPrivateTestServer(t, func(c *Config) {
+		c.QueryBudget = 3
+		c.RateBurst = 100
+		c.QueryTimeout = 50 * time.Millisecond
+	})
+	addr, received := countingServer(t)
+
+	// Two servers x two records = 4 queries, one more than the budget.
+	body := `{"servers":[{"address":"` + addr + `"},{"address":"` + addr + `"}],` +
+		`"records":[{"fqdn":"a.example","type":"A"},{"fqdn":"b.example","type":"A"}]}`
+	rec := do(t, s, http.MethodPost, "/api/query", body)
+	if rec.Code != http.StatusTooManyRequests {
+		t.Fatalf("status = %d, want 429 (%s)", rec.Code, rec.Body.String())
+	}
+	if rec.Header().Get("Retry-After") == "" {
+		t.Error("429 should carry Retry-After")
+	}
+
+	// A request that fits proves the listener counts what it gets.
+	one := `{"servers":[{"address":"` + addr + `"}],"records":[{"fqdn":"a.example","type":"A"}]}`
+	if rec := do(t, s, http.MethodPost, "/api/query", one); rec.Code != http.StatusOK {
+		t.Fatalf("in-budget request: status = %d (%s)", rec.Code, rec.Body.String())
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for received.Load() == 0 && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if got := received.Load(); got < 1 || got > 2 {
+		// One query, possibly retried once by the client; never the four.
+		t.Errorf("listener received %d packets, want only the in-budget query", got)
 	}
 }
 
@@ -251,18 +502,72 @@ func TestCloseIsIdempotent(t *testing.T) {
 	s.Close() // must not panic on a double close
 }
 
+func queryBody(addr string) string {
+	return `{"servers":[{"name":"x","address":"` + addr + `"}],"records":[{"fqdn":"example.com","type":"A"}]}`
+}
+
+func errorOf(t *testing.T, rec *httptest.ResponseRecorder) string {
+	t.Helper()
+	var body map[string]string
+	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+		t.Fatalf("decode %q: %v", rec.Body.String(), err)
+	}
+	return body["error"]
+}
+
 func TestQueryRejectsNonPublicServers(t *testing.T) {
 	s := newTestServer(t)
 
 	for _, addr := range []string{
-		"127.0.0.1:1", "10.0.0.1", "192.168.1.1", "172.16.0.53", "169.254.169.254",
-		"100.64.0.1", "[::1]:53", "fd00::53", "fe80::1", "0.0.0.0", "224.0.0.251",
-		"255.255.255.255", "localhost",
+		"127.0.0.1:1", "127.0.0.11", "::ffff:127.0.0.11", "10.0.0.1", "192.168.1.1",
+		"172.16.0.53", "169.254.169.254", "100.64.0.1", "198.18.0.1", "240.0.0.1",
+		"192.0.0.8", "[::1]:53", "fd00::53", "fe80::1", "0.0.0.0", "224.0.0.251",
+		"255.255.255.255", "64:ff9b::a00:1", "2002:a00:1::1",
 	} {
-		body := `{"servers":[{"address":"` + addr + `"}],"records":[{"fqdn":"example.com","type":"A"}]}`
-		rec := do(t, s, http.MethodPost, "/api/query", body)
+		rec := do(t, s, http.MethodPost, "/api/query", queryBody(addr))
 		if rec.Code != http.StatusBadRequest {
 			t.Errorf("%s: status = %d, want 400 (%s)", addr, rec.Code, rec.Body.String())
+		}
+	}
+}
+
+func TestQueryRejectsHostnamesWithoutRevealingAnything(t *testing.T) {
+	s := newTestServer(t)
+
+	// localhost resolves to loopback and coolify-db stands in for a name on
+	// the host's network; nonexistent.invalid resolves nowhere. All three
+	// must get the same answer, with no address in it.
+	for _, addr := range []string{"localhost", "coolify-db", "nonexistent.invalid"} {
+		rec := do(t, s, http.MethodPost, "/api/query", queryBody(addr))
+		if rec.Code != http.StatusBadRequest {
+			t.Errorf("%s: status = %d, want 400", addr, rec.Code)
+			continue
+		}
+		if got, want := errorOf(t, rec), `server "`+addr+`" must be an IP address`; got != want {
+			t.Errorf("%s: error = %q, want %q", addr, got, want)
+		}
+	}
+}
+
+func TestQueryRejectsPortsOtherThan53(t *testing.T) {
+	s := newTestServer(t)
+	for _, addr := range []string{"1.1.1.1:5353", "8.8.8.8:1", "[2606:4700:4700::1111]:853"} {
+		rec := do(t, s, http.MethodPost, "/api/query", queryBody(addr))
+		if rec.Code != http.StatusBadRequest || !strings.Contains(errorOf(t, rec), "only port 53") {
+			t.Errorf("%s: status = %d (%s), want 400 for the port", addr, rec.Code, rec.Body.String())
+		}
+	}
+}
+
+func TestQueryAcceptsPublicServers(t *testing.T) {
+	s := newTestServer(t)
+	// An unsupported record type fails validation after the servers have
+	// passed, so this checks the server is accepted without sending queries.
+	for _, addr := range []string{"1.1.1.1", "8.8.8.8", "1.1.1.1:53", "2606:4700:4700::1111"} {
+		body := `{"servers":[{"address":"` + addr + `"}],"records":[{"fqdn":"example.com","type":"NOPE"}]}`
+		rec := do(t, s, http.MethodPost, "/api/query", body)
+		if got := errorOf(t, rec); !strings.Contains(got, "unsupported record type") {
+			t.Errorf("%s: error = %q, want the server accepted", addr, got)
 		}
 	}
 }
