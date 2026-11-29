@@ -299,6 +299,8 @@ the package, which runs the test suite in its check phase.
 The resolver tests spin up an in-process DNS server on loopback, so the suite
 needs no network.
 
+Pull requests get a [Bruk](bruk.yml) preview of the web UI.
+
 ## History
 
 This started in 2019 as a Nuxt/Vue app whose Express backend shelled out to

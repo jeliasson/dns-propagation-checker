@@ -1,0 +1,4 @@
+# The preview runs the compose service below and routes to its web UI.
+preview:
+  service: dns-propagation-checker
+  port: 3000
